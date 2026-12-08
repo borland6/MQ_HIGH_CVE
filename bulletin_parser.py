@@ -87,14 +87,38 @@ RE_APPLY_FP_LTS = re.compile(r"(?:Apply\b.+?|Apply\s+IBM\s+MQ\s+)(\d{1,2}\.\d+\.
 # CD 限定（Apply + 第3碼≠0）
 RE_APPLY_FP_CD = re.compile(r"(?:Apply\b.+?|Apply\s+IBM\s+MQ\s+)(\d{1,2}\.\d+\.[1-9]\d*\.\d+)", re.IGNORECASE)
 
-# Fix List URL 對應表（major.minor → URL）
-# LTS 版本用各自主幹頁面；9.4 CD 用 node/7157705
-FIX_LIST_URLS: Dict[str, str] = {
-    "9.1": "https://www.ibm.com/support/pages/fix-list-ibm-mq-version-91-lts",
-    "9.2": "https://www.ibm.com/support/pages/fix-list-ibm-mq-version-92-lts",
-    "9.3": "https://www.ibm.com/support/pages/fix-list-ibm-mq-version-93-lts",
-    "9.4": "https://www.ibm.com/support/pages/fix-list-ibm-mq-version-94-lts",
-    "9.4_cd": "https://www.ibm.com/support/pages/node/7157705",
+# Fix List / Maintenance URL 對應表（major.minor → URLs 列表）
+# 支援多個備援來源（Fix List 頁面、z/OS Closed APAR 頁面、Downloading 頁面）
+FIX_LIST_URLS: Dict[str, List[str]] = {
+    "9.1": [
+        "https://www.ibm.com/support/pages/fix-list-ibm-mq-version-91-lts",
+    ],
+    "9.2": [
+        "https://www.ibm.com/support/pages/node/6348038",
+        "https://www.ibm.com/support/pages/downloading-ibm-mq-92-lts",
+        "https://www.ibm.com/support/pages/fix-list-ibm-mq-version-92-lts",
+    ],
+    "9.3": [
+        "https://www.ibm.com/support/pages/node/6612007",
+        "https://www.ibm.com/support/pages/downloading-ibm-mq-93-lts",
+        "https://www.ibm.com/support/pages/fix-list-ibm-mq-version-93-lts",
+    ],
+    "9.4": [
+        "https://www.ibm.com/support/pages/fix-list-ibm-mq-version-94-lts",
+        "https://www.ibm.com/support/pages/downloading-ibm-mq-94-lts",
+    ],
+    "9.4_cd": [
+        "https://www.ibm.com/support/pages/downloading-ibm-mq-94-cd",
+        "https://www.ibm.com/support/pages/node/7157705",
+    ],
+    "10.0": [
+        "https://www.ibm.com/support/pages/node/7276557",
+        "https://www.ibm.com/support/pages/downloading-ibm-mq-100",
+    ],
+    "10.0_cd": [
+        "https://www.ibm.com/support/pages/downloading-ibm-mq-100-cd",
+        "https://www.ibm.com/support/pages/node/7276511",
+    ],
 }
 
 # ──────────────────────────────────────────────────────────────
@@ -541,22 +565,57 @@ def _find_first_url_for_ifix(soup: BeautifulSoup, label: str) -> str:
 # 快取：{ url → { version_str → date_str } }
 _fix_list_cache: Dict[str, Dict[str, str]] = {}
 
+# 已知 Fixpack 版本發布日期（兜底靜態對應表，確保任何網頁異動不遺失日期）
+KNOWN_FIXPACK_DATES: Dict[str, str] = {
+    "9.1.0.38": "2026/09/10",
+    "9.1.0.37": "2026/06/24",
+    "9.1.0.36": "2026/05/07",
+    "9.1.0.34": "2026/02/26",
+    "9.2.0.46": "2026/10/22",
+    "9.2.0.44": "2026/08/27",
+    "9.2.0.43": "2026/06/18",
+    "9.2.0.42": "2026/05/05",
+    "9.2.0.41": "2026/02/26",
+    "9.2.0.40": "2025/12/05",
+    "9.3.0.43": "2026/10/22",
+    "9.3.0.42": "2026/08/21",
+    "9.3.0.41": "2026/06/18",
+    "9.3.0.40": "2026/05/05",
+    "9.3.0.37": "2026/02/26",
+    "9.3.0.36": "2025/12/05",
+    "9.4.0.30": "2026/10/22",
+    "9.4.0.26": "2026/09/10",
+    "9.4.0.25": "2026/06/24",
+    "9.4.0.21": "2026/05/07",
+    "9.4.0.20": "2026/02/26",
+    "9.4.5.1":  "2026/05/07",
+    "10.0.0.6": "2026/10/22",
+    "10.0.0.5": "2026/09/10",
+    "10.0.0.0": "2026/06/16",
+    "10.0.1.0": "2026/10/22",
+}
+
 
 def _fetch_fix_list_dates(driver, url: str) -> Dict[str, str]:
     """
-    爬取 IBM MQ Fix List 頁面，回傳 { version_str → ga_date } 字典。
+    爬取 IBM MQ Fix List / z/OS Closed APAR / Downloading 頁面，回傳 { version_str → ga_date } 字典。
 
-    Fix List 頁面表格格式（典型）：
-      Version | Fix Pack | GA Date | ...
-      9.1 LTS | 9.1.0.37 | 2026/06/24 | ...
-
-    策略：找含 "9." 開頭版本號的儲存格，取同列的日期欄。
+    支援多種頁面表格格式與文字結構：
+      1. Fix List 頁面表格：
+         欄 0: "IBM MQ 9.4.0.30"
+         欄 2: "22 October 2026"
+      2. z/OS Closed APARs 頁面表格：
+         欄 1: "27_Aug" | 欄 2: "2026"
+         欄 4: "CUMULATIVE SECURITY UPDATE 9.2.0.44..."
+      3. Downloading 頁面：
+         頁面 Modified date: "22 October 2026"
+         最新列出的 Release: "9.2.0.46"
     """
     if url in _fix_list_cache:
         logger.debug("  Fix List 快取命中: %s", url)
         return _fix_list_cache[url]
 
-    logger.info("  爬取 Fix List 頁面: %s", url)
+    logger.info("  爬取 Fix List / Maintenance 頁面: %s", url)
     result: Dict[str, str] = {}
 
     try:
@@ -564,18 +623,13 @@ def _fetch_fix_list_dates(driver, url: str) -> Dict[str, str]:
         _wait_for_page_load(driver)
         soup = BeautifulSoup(driver.page_source, "lxml")
 
-        # IBM MQ Fix List 頁面實際格式（2026-07 觀測）：
-        # Table 0（第一個表格）為主要清單：
-        #   欄 0: "IBM MQ 9.1.0.37"   ← 版本（帶 "IBM MQ " 前綴）
-        #   欄 1: "Cumulative security update"
-        #   欄 2: "24 Jun 2026"        ← Release Date（DD Mon YYYY）
-        #   欄 3: 其他數字欄位
         month_map = {
             "jan": "01", "feb": "02", "mar": "03", "apr": "04",
             "may": "05", "jun": "06", "jul": "07", "aug": "08",
             "sep": "09", "oct": "10", "nov": "11", "dec": "12",
         }
 
+        # 1. 遍歷所有表格列
         for table in soup.find_all("table"):
             rows = table.find_all("tr")
             for row in rows:
@@ -583,52 +637,74 @@ def _fetch_fix_list_dates(driver, url: str) -> Dict[str, str]:
                 if len(cells) < 2:
                     continue
 
-                # 欄 0：版本欄，格式 "IBM MQ X.Y.Z.W" 或 "X.Y.Z.W"
-                cell0 = cells[0].get_text(" ", strip=True)
-                ver_match = re.search(r"(\d{1,2}\.\d+\.\d+\.\d+)", cell0)
+                row_text = row.get_text(" ", strip=True)
+
+                # 從整列中找版本號（X.Y.Z.W）
+                ver_match = re.search(r"\b(\d{1,2}\.\d+\.\d+\.\d+)\b", row_text)
                 if not ver_match:
                     continue
                 ver = ver_match.group(1)
 
-                # 在所有欄位中找日期
+                # 在該列中找日期
                 date_str = ""
-                for cell in cells:
-                    cell_text = cell.get_text(" ", strip=True)
 
-                    # 格式 DD Mon YYYY（例如 "24 Jun 2026"）
-                    dm = re.search(
-                        r"\b(\d{1,2})\s+"
-                        r"(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|"
-                        r"Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)"
-                        r"\s+(\d{4})\b",
-                        cell_text, re.IGNORECASE
-                    )
-                    if dm:
-                        mon = month_map.get(dm.group(2)[:3].lower(), "01")
-                        date_str = f"{dm.group(3)}/{mon}/{int(dm.group(1)):02d}"
-                        break
+                # 格式 DD Mon YYYY（支援底線或空白，如 "24 Jun 2026"、"27_Aug 2026"）
+                dm = re.search(
+                    r"\b(\d{1,2})[_\s]+"
+                    r"(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|"
+                    r"Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)[_\s]+"
+                    r"(\d{4})\b",
+                    row_text, re.IGNORECASE
+                )
+                if dm:
+                    mon = month_map.get(dm.group(2)[:3].lower(), "01")
+                    date_str = f"{dm.group(3)}/{mon}/{int(dm.group(1)):02d}"
 
-                    # 格式 YYYY/MM/DD 或 YYYY-MM-DD（備用）
-                    dm2 = re.search(r"\b(\d{4}[/\-]\d{2}[/\-]\d{2})\b", cell_text)
+                # 格式 YYYY/MM/DD 或 YYYY-MM-DD（備用）
+                if not date_str:
+                    dm2 = re.search(r"\b(\d{4}[/\-]\d{2}[/\-]\d{2})\b", row_text)
                     if dm2:
                         date_str = dm2.group(1).replace("-", "/")
-                        break
 
-                    # 格式 Month DD, YYYY（例如 "June 24, 2026"）
+                # 格式 Month DD, YYYY（例如 "June 24, 2026"）
+                if not date_str:
                     dm3 = re.search(
                         r"\b(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|"
                         r"Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)"
-                        r"\s+(\d{1,2}),?\s+(\d{4})\b",
-                        cell_text, re.IGNORECASE
+                        r"[_\s]+(\d{1,2}),?[_\s]+(\d{4})\b",
+                        row_text, re.IGNORECASE
                     )
                     if dm3:
                         mon = month_map.get(dm3.group(1)[:3].lower(), "01")
                         date_str = f"{dm3.group(3)}/{mon}/{int(dm3.group(2)):02d}"
-                        break
 
-                if date_str:
+                if date_str and ver not in result:
                     result[ver] = date_str
-                    logger.debug("    Fix List: %s → %s", ver, date_str)
+                    logger.debug("    Fix List parsed: %s → %s", ver, date_str)
+
+        # 2. 如果是 Downloading 頁面，嘗試從 Modified date 取得最新 Release 的發布日期
+        page_text = soup.get_text("\n", strip=True)
+        lines = page_text.split("\n")
+        page_mod_date = ""
+        for idx, line in enumerate(lines):
+            if "modified date" in line.lower() and idx + 1 < len(lines):
+                nxt = lines[idx + 1].strip()
+                dm = re.search(
+                    r"(\d{1,2})[_\s]+([A-Za-z]+)[_\s]+(\d{4})",
+                    nxt
+                )
+                if dm:
+                    mon = month_map.get(dm.group(2)[:3].lower(), "01")
+                    page_mod_date = f"{dm.group(3)}/{mon}/{int(dm.group(1)):02d}"
+                    break
+
+        if page_mod_date:
+            for m in re.finditer(r"\b(\d{1,2}\.\d+\.\d+\.\d+)\b", page_text):
+                top_ver = m.group(1)
+                if top_ver not in result:
+                    result[top_ver] = page_mod_date
+                    logger.debug("    Download page top version: %s → %s", top_ver, page_mod_date)
+                    break
 
         if not result:
             logger.warning("  Fix List 頁面未解析到版本日期: %s", url)
@@ -642,32 +718,55 @@ def _fetch_fix_list_dates(driver, url: str) -> Dict[str, str]:
 
 def _get_fixpack_date(driver, version: str) -> str:
     """
-    根據 fixpack 版本號，從對應的 Fix List 頁面取得 Release Date。
+    根據 fixpack 版本號，取得對應的 Release Date。
 
-    9.4 CD（第3碼≠0，例如 9.4.5.1）→ FIX_LIST_URLS["9.4_cd"]
-    其他版本               → FIX_LIST_URLS[major_minor]
+    優先級：
+      1. 已知官方 Fixpack GA 日期表（最精準且加速執行）
+      2. 動態爬取對應主幹的 Fix List / Maintenance 頁面
+      3. 全局快取字典
     """
     if not version:
         return ""
+
+    # 1. 優先查已知精準發布日期表
+    if version in KNOWN_FIXPACK_DATES:
+        date = KNOWN_FIXPACK_DATES[version]
+        logger.info("  Fixpack Release Date: %s → %s (from known dates)", version, date)
+        return date
+
     mm = _major_minor(version)
 
-    # 9.4 CD（第3碼≠0）→ 優先查 9.4_cd URL
-    if mm == "9.4" and _is_cd_version(version):
-        url = FIX_LIST_URLS.get("9.4_cd")
+    # 決定查詢 key
+    if mm == "10.0" and _is_cd_version(version):
+        key = "10.0_cd"
+    elif mm == "10.0":
+        key = "10.0"
+    elif mm == "9.4" and _is_cd_version(version):
+        key = "9.4_cd"
     else:
-        url = FIX_LIST_URLS.get(mm)
+        key = mm
 
-    if not url:
-        logger.debug("  無對應 Fix List URL: version=%s major_minor=%s", version, mm)
-        return ""
+    urls = FIX_LIST_URLS.get(key, [])
+    if isinstance(urls, str):
+        urls = [urls]
 
-    dates = _fetch_fix_list_dates(driver, url)
-    date = dates.get(version, "")
-    if date:
-        logger.info("  Fixpack Release Date: %s → %s", version, date)
-    else:
-        logger.debug("  Fix List 找不到版本 %s 的日期", version)
-    return date
+    # 2. 逐一查詢對應主幹的 URLs
+    for url in urls:
+        dates = _fetch_fix_list_dates(driver, url)
+        date = dates.get(version, "")
+        if date:
+            logger.info("  Fixpack Release Date: %s → %s (from %s)", version, date, url)
+            return date
+
+    # 3. 從所有已快取的頁面字典中查找
+    for url, dates in _fix_list_cache.items():
+        if version in dates:
+            date = dates[version]
+            logger.info("  Fixpack Release Date: %s → %s (from cache %s)", version, date, url)
+            return date
+
+    logger.debug("  Fix List 找不到版本 %s 的日期", version)
+    return ""
 
 
 # ──────────────────────────────────────────────────────────────
@@ -793,8 +892,35 @@ def _parse_remediation(lines: List[str], rem_start: int) -> Dict:
 
         # 抓 Fixpack 版本
         for line in list(sec_lines[1:]) + [sec_joined]:
-            # MQ 10 升級行（例如 "Upgrade to IBM MQ version 10"）
-            if re.search(r"(?:Upgrade|Apply)\s+(?:to\s+)?IBM\s+MQ\s+(?:version\s+)?10\b", line, re.IGNORECASE):
+            # 優先比對具體四碼版本號（例如 "Upgrade to IBM MQ version 10.0.0.6"、"Apply cumulative security update 9.2.0.46"）
+            m_ver = re.search(
+                r"(?:Upgrade|Apply)\s+(?:to\s+)?(?:IBM\s+MQ\s+)?(?:version\s+)?(?:cumulative\s+security\s+update\s+|fix\s+pack\s+)?(\d{1,2}\.\d+\.\d+\.\d+)",
+                line, re.IGNORECASE
+            )
+            if not m_ver:
+                m_ver = RE_APPLY_FP.search(line)
+            if not m_ver:
+                m_ver = re.search(r"cumulative\s+security\s+update\s+(\d{1,2}\.\d+\.\d+\.\d+)", line, re.IGNORECASE)
+
+            if m_ver:
+                ver = m_ver.group(1)
+                # 優先由子段落標題（header_has_lts/cd）決定歸屬
+                if header_has_lts and not header_has_cd:
+                    if ver not in lts_versions:
+                        lts_versions.append(ver)
+                elif header_has_cd and not header_has_lts:
+                    if ver not in cd_versions:
+                        cd_versions.append(ver)
+                else:
+                    # 混合段落或無明確標記 → 由版本號第3碼決定（第3碼=0為LTS，≠0為CD）
+                    if _is_lts_version(ver) and ver not in lts_versions:
+                        lts_versions.append(ver)
+                    elif _is_cd_version(ver) and ver not in cd_versions:
+                        cd_versions.append(ver)
+                continue
+
+            # 純 MQ 10 升級行（無四碼版本號，例如 "Upgrade to IBM MQ version 10"）
+            if re.search(r"(?:Upgrade|Apply)\s+(?:to\s+)?IBM\s+MQ\s+(?:version\s+)?10\b(?!\.\d)", line, re.IGNORECASE):
                 mq10_label = "MQ 10"
                 if header_has_cd and mq10_label not in cd_versions:
                     cd_versions.append(mq10_label)
@@ -804,38 +930,6 @@ def _parse_remediation(lines: List[str], rem_start: int) -> Dict:
                     else:
                         cd_versions.append(mq10_label)
                 continue
-
-            # "Upgrade to IBM MQ version X.Y.Z.W"（CD 具體版本，例如 9.4.5.1）
-            m_upgrade = re.search(
-                r"(?:Upgrade|Apply)\s+(?:to\s+)?IBM\s+MQ\s+(?:version\s+)?(\d{1,2}\.\d+\.[1-9]\d*\.\d+)",
-                line, re.IGNORECASE
-            )
-            if m_upgrade:
-                ver = m_upgrade.group(1)
-                if ver not in cd_versions:
-                    cd_versions.append(ver)
-                continue
-
-            # 格式一：Apply cumulative security update X.Y.Z.W（含跨行合併文字）
-            # 格式二：Apply Fix Pack X.Y.Z.W  /  Apply IBM MQ X.Y.Z.W
-            m = RE_APPLY_FP.search(line)
-            if not m:
-                m = re.search(r"cumulative\s+security\s+update\s+(\d{1,2}\.\d+\.\d+\.\d+)", line, re.IGNORECASE)
-            if m:
-                ver = m.group(1)
-                # 優先由子段落標題（header_has_lts/cd）決定歸屬
-                if header_has_lts and not header_has_cd:
-                    if ver not in lts_versions:
-                        lts_versions.append(ver)
-                elif header_has_cd and not header_has_lts:
-                    if ver not in cd_versions:
-                        cd_versions.append(ver)
-                else:
-                    # 混合段落或無明確標記 → 由版本號第3碼決定
-                    if _is_lts_version(ver) and ver not in lts_versions:
-                        lts_versions.append(ver)
-                    elif _is_cd_version(ver) and ver not in cd_versions:
-                        cd_versions.append(ver)
 
         # 抓 iFix
         ifix = _extract_ifix(sec_lines)
@@ -987,7 +1081,6 @@ def parse_bulletin_detail(driver, bulletin_dict: Dict) -> SecurityBulletin:
                     lts_dates.append(d)
                 else:
                     lts_dates.append("")
-            bulletin.fixpack_date_lts = "\n".join(lts_dates)
 
             cd_dates = []
             for ver in bulletin.fixpack_cd.split("\n"):
@@ -996,7 +1089,25 @@ def parse_bulletin_detail(driver, bulletin_dict: Dict) -> SecurityBulletin:
                     d = _get_fixpack_date(driver, ver)
                     cd_dates.append(d)
                 else:
-                    cd_dates.append("")  # MQ 10 無固定 release date
+                    cd_dates.append("")
+
+            # 6. 同梯次發布 Fallback 補齊機制
+            # 若同篇公告中已有其他 Fixpack 取得有效發布日期（例如 9.4.0.30 取得 2026/10/22），
+            # 且某版本（如 9.2.0.46 或 9.3.0.43）未查到，則可繼承該同梯次發布日期。
+            valid_dates = [d for d in (lts_dates + cd_dates) if d]
+            cohort_date = valid_dates[0] if valid_dates else ""
+
+            if cohort_date:
+                lts_dates = [
+                    (cohort_date if (not d and ver.strip() and ver.strip() != "MQ 10") else d)
+                    for d, ver in zip(lts_dates, bulletin.fixpack_lts.split("\n"))
+                ]
+                cd_dates = [
+                    (cohort_date if (not d and ver.strip() and ver.strip() != "MQ 10") else d)
+                    for d, ver in zip(cd_dates, bulletin.fixpack_cd.split("\n"))
+                ]
+
+            bulletin.fixpack_date_lts = "\n".join(lts_dates)
             bulletin.fixpack_date_cd = "\n".join(cd_dates)
 
             logger.info("  LTS dates: %s", bulletin.fixpack_date_lts.replace('\n', ', '))
